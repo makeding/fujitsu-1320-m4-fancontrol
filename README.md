@@ -2,11 +2,11 @@
 
 Small helper for controlling fan PWM on a Fujitsu PRIMERGY TX1320 M4 through local iRMC S5 IPMI OEM commands.
 
-Tested environment:
+Tested environments:
 
 - FUJITSU PRIMERGY TX1320 M4
-- iRMC S5 Firmware Revision 3.31P (1.00)
-- SDR 3.40
+- iRMC S5 Firmware Revision 3.31P (1.00) / SDR 3.40
+- iRMC S5 Firmware Revision 3.71P / SDRR 3.44
 
 Other iRMC firmware versions and other PRIMERGY models are not guaranteed.
 
@@ -104,6 +104,15 @@ If your sensor names differ:
 /usr/local/sbin/irmc_fan_daemon.py \
   --mlx-chip mlx5-pci-0200 \
   --mlx-label sensor0
+```
+
+If you do not have Mellanox NICs installed, pass empty chip names to disable them (otherwise the missing-sensor failsafe keeps PWM at `--missing-sensor-pwm`). You can also enable a moving average for CPU temperature via `--cpu-avg-samples` to avoid ramping PSU fans on short turbo spikes:
+
+```bash
+/usr/local/sbin/irmc_fan_daemon.py \
+  --mlx-chip= \
+  --mlx2-chip= \
+  --cpu-avg-samples 5
 ```
 
 ## systemd
