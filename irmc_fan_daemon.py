@@ -5,6 +5,7 @@ import signal
 import subprocess
 import sys
 import time
+from collections import deque
 from dataclasses import dataclass
 
 
@@ -96,24 +97,38 @@ def ramp(temp: float | None, points: list[tuple[float, int]]) -> int:
     return points[-1][1]
 
 
-def choose_pwm(args: argparse.Namespace, readings: TempReadings) -> tuple[int, dict[str, float | None]]:
-    mlx = readings.get(args.mlx_chip, args.mlx_label)
+def choose_pwm(
+    args: argparse.Namespace,
+    readings: TempReadings,
+    cpu_window: deque[float],
+) -> tuple[int, dict[str, float | None]]:
+    mlx = readings.get(args.mlx_chip, args.mlx_label) if args.mlx_chip else None
     mlx2 = readings.get(args.mlx2_chip, args.mlx2_label) if args.mlx2_chip else None
-    cpu = readings.get(args.cpu_chip, args.cpu_label)
+    cpu_raw = readings.get(args.cpu_chip, args.cpu_label)
     pch = readings.get(args.pch_chip, args.pch_label)
 
-    values = {"mlx": mlx, "mlx2": mlx2, "cpu": cpu, "pch": pch}
+    if cpu_raw is not None:
+        cpu_window.append(cpu_raw)
+        cpu_avg = sum(cpu_window) / len(cpu_window)
+        cpu_eff = cpu_raw if cpu_raw >= args.cpu_emergency_temp else cpu_avg
+    else:
+        cpu_avg = None
+        cpu_eff = None
+
+    values = {"mlx": mlx, "mlx2": mlx2, "cpu": cpu_raw, "cpu_avg": cpu_avg, "pch": pch}
     targets = [
         ramp(mlx, [(68, 30), (75, 35), (80, 45), (85, 60), (90, 80), (95, 100)]),
         ramp(mlx2, [(68, 30), (75, 35), (80, 45), (85, 60), (90, 80), (95, 100)]),
-        ramp(cpu, [(50, 30), (65, 38), (75, 50), (86, 75), (95, 100)]),
+        ramp(cpu_eff, [(50, 30), (65, 38), (75, 50), (86, 75), (95, 100)]),
         ramp(pch, [(60, 30), (70, 38), (80, 50), (90, 75), (98, 100)]),
     ]
 
     wanted = max(args.min_pwm, max(targets))
-    if mlx is None:
+    if args.mlx_chip and mlx is None:
         wanted = max(wanted, args.missing_sensor_pwm)
-    if cpu is None:
+    if args.mlx2_chip and mlx2 is None:
+        wanted = max(wanted, args.missing_sensor_pwm)
+    if cpu_raw is None:
         wanted = max(wanted, args.missing_sensor_pwm)
     return min(args.max_pwm, wanted), values
 
@@ -123,6 +138,8 @@ def smooth_pwm(args: argparse.Namespace, current: int | None, wanted: int) -> in
         return wanted
     if wanted > current:
         return min(wanted, current + args.step_up)
+    if wanted <= args.min_pwm and current > args.min_pwm:
+        return max(wanted, current - args.step_down)
     if wanted < current - args.down_hysteresis:
         return max(wanted, current - args.step_down)
     return current
@@ -138,12 +155,13 @@ def daemon(args: argparse.Namespace) -> None:
 
     current: int | None = None
     last_apply = 0.0
+    cpu_window: deque[float] = deque(maxlen=max(1, args.cpu_avg_samples))
 
     try:
         while not STOP:
             try:
                 readings = read_sensors(args)
-                wanted, values = choose_pwm(args, readings)
+                wanted, values = choose_pwm(args, readings, cpu_window)
                 next_pwm = smooth_pwm(args, current, wanted)
 
                 now = time.monotonic()
@@ -152,16 +170,21 @@ def daemon(args: argparse.Namespace) -> None:
                     current = next_pwm
                     last_apply = now
 
-                print(
+                log_parts = [
                     time.strftime("%Y-%m-%d %H:%M:%S"),
                     f"pwm={current if current is not None else next_pwm}%",
                     f"want={wanted}%",
-                    f"mlx={fmt_temp(values['mlx'])}",
-                    f"mlx2={fmt_temp(values['mlx2'])}",
-                    f"cpu={fmt_temp(values['cpu'])}",
-                    f"pch={fmt_temp(values['pch'])}",
-                    flush=True,
-                )
+                ]
+                if args.mlx_chip:
+                    log_parts.append(f"mlx={fmt_temp(values['mlx'])}")
+                if args.mlx2_chip:
+                    log_parts.append(f"mlx2={fmt_temp(values['mlx2'])}")
+                if args.cpu_avg_samples > 1:
+                    log_parts.append(f"cpu={fmt_temp(values['cpu'])}(avg={fmt_temp(values['cpu_avg'])})")
+                else:
+                    log_parts.append(f"cpu={fmt_temp(values['cpu'])}")
+                log_parts.append(f"pch={fmt_temp(values['pch'])}")
+                print(*log_parts, flush=True)
             except Exception as exc:
                 print(time.strftime("%Y-%m-%d %H:%M:%S"), f"error: {exc}", file=sys.stderr, flush=True)
                 if args.fail_pwm > 0:
@@ -188,6 +211,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--step-up", type=int, default=20)
     parser.add_argument("--step-down", type=int, default=5)
     parser.add_argument("--down-hysteresis", type=int, default=5)
+    parser.add_argument("--cpu-avg-samples", type=int, default=1)
+    parser.add_argument("--cpu-emergency-temp", type=float, default=92.0)
     parser.add_argument("--missing-sensor-pwm", type=int, default=60)
     parser.add_argument("--fail-pwm", type=int, default=70)
     parser.add_argument("--clear-on-exit", action="store_true")
